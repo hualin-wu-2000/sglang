@@ -461,9 +461,14 @@ class HiCacheController:
         self.storage_config = self._generate_storage_config(
             model_name, storage_backend_extra_config
         )
-        # for MLA models, only one rank needs to backup the KV cache
+        # For MLA models the latent KV is replicated across TP ranks, so only one
+        # rank needs to backup the KV cache. That no longer holds under attention
+        # CP: every CP rank owns a disjoint slice of each page (tokens under
+        # CP-interleave, layers under DSA cache layer split), so each rank must
+        # back up its own slice under its own cp-scoped key.
         self.backup_skip = (
             self.storage_config.is_mla_model
+            and self.storage_config.attn_cp_size == 1
             # todo: load balancing
             and self.storage_config.tp_rank != 0
         )

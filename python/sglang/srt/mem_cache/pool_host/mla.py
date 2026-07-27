@@ -340,9 +340,24 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                         element_dim=self.kv_cache_dim,
                     )
                 else:
-                    raise ValueError(
-                        "Layer-sharded MLA HiCache backup with page_first layout "
-                        "requires the JIT one-layer kernel."
+                    # The one-layer JIT kernel needs element_size % 128 == 0,
+                    # which fails for e.g. fp8 MLA (kv_cache_dim=576 -> 576 B).
+                    # Fall back to the compiled all-layer LF->PF kernel restricted
+                    # to this single owned layer: point dst at the layer's
+                    # page-first slot (data_refs[host_layer]) and pass num_layers=1.
+                    src_layer_ptr = torch.tensor(
+                        [device_pool.kv_buffer[layer_id].data_ptr()],
+                        dtype=torch.uint64,
+                        device=device_pool.device,
+                    )
+                    transfer_kv_all_layer_mla_lf_pf(
+                        src_layers=src_layer_ptr,
+                        dst=self.data_refs[host_layer],
+                        src_indices=device_indices,
+                        dst_indices=host_indices,
+                        item_size=self.token_stride_size,
+                        dst_layout_dim=self.layout_dim,
+                        num_layers=1,
                     )
             else:
                 raise ValueError(

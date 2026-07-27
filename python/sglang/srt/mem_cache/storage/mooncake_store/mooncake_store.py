@@ -560,6 +560,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 else:
                     self.mha_suffix = [f"{rank}" for rank in target_ranks]
 
+            # Under attention CP each rank owns a disjoint slice of every page
+            # (tokens under CP-interleave, and layers under DSA cache layer
+            # split), so the slices must not share a key or ranks would read
+            # back another rank's data. Mirrors HiCacheFile's cp config suffix.
+            if self.attn_cp_size > 1:
+                cp_tag = f"cp{self.attn_cp_rank}_{self.attn_cp_size}"
+                self.mla_suffix = (
+                    f"{self.mla_suffix}_{cp_tag}" if self.mla_suffix else cp_tag
+                )
+                if isinstance(self.mha_suffix, list):
+                    self.mha_suffix = [f"{s}_{cp_tag}" for s in self.mha_suffix]
+                else:
+                    self.mha_suffix = f"{self.mha_suffix}_{cp_tag}"
+
             self.registered_pools = {}
 
             self.gb_per_page = None

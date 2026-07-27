@@ -1532,6 +1532,13 @@ class HostPoolGroup:
             getattr(entry.host_pool, "can_use_write_back_jit", False)
             for entry in entries
         )
+        # Layer-sharded pools back up per owned layer through the compiled
+        # LF->PF kvcacheio kernels, which require CUDA-resident indices. The
+        # staged all-layer write-back JIT kernel (which lets start_writing keep
+        # indices on CPU) is never used on that path, so disable it here to make
+        # start_writing() move indices to the GPU.
+        if getattr(self.anchor_entry.device_pool, "layer_shard_enabled", False):
+            self.can_use_write_back_jit = False
 
     @property
     def kv_buffer(self):
@@ -1882,9 +1889,23 @@ class DSAIndexerPoolHost(HostKVCache):
                     item_size=self.indexer_page_stride_size,
                 )
             elif self.layout == "page_first":
-                raise ValueError(
-                    "Layer-sharded DSA indexer HiCache backup with page_first "
-                    "layout is not supported without a per-layer LF->PF kernel."
+                # Mirror backup_from_device_all_layer's all-layer LF->PF path,
+                # restricted to this single owned layer. index_k_with_scale_buffer
+                # is uint8 page-first (page_num, layer_num, 1, page_stride), so the
+                # host_layer slice offsets dst by exactly host_layer * item_size.
+                src_layer_ptr = torch.tensor(
+                    [device_pool.index_k_with_scale_buffer[layer_id].data_ptr()],
+                    dtype=torch.uint64,
+                    device=self.device_pool.device,
+                )
+                transfer_kv_all_layer_mla_lf_pf(
+                    src_layers=src_layer_ptr,
+                    dst=self.index_k_with_scale_buffer[:, host_layer],
+                    src_indices=device_page_indices,
+                    dst_indices=host_page_indices,
+                    item_size=self.indexer_page_stride_size,
+                    dst_layout_dim=self.indexer_layout_dim,
+                    num_layers=1,
                 )
             else:
                 raise ValueError(f"Unsupported layout: {self.layout}")
