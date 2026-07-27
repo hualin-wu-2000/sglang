@@ -6247,6 +6247,17 @@ class ServerArgs:
         # Step 2: Storage-layout normalization without changing io backend.
         self._resolve_storage_layout_compatibility()
 
+        if (
+            self.enable_dsa_cache_layer_split
+            and self.enable_hierarchical_cache
+            and self.hicache_mem_layout == "page_first_direct"
+        ):
+            raise ValueError(
+                "--enable-dsa-cache-layer-split does not support HiCache "
+                "page_first_direct layout. Use --hicache-io-backend kernel "
+                "with --hicache-mem-layout page_first."
+            )
+
     def _resolve_layout_io_compatibility(self):
         if (
             self.hicache_mem_layout == "page_first_direct"

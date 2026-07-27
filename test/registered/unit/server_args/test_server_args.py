@@ -965,6 +965,19 @@ class TestHiCacheArgs(unittest.TestCase):
         self.assertEqual(args.hicache_mem_layout, "page_first")
         self.assertIsNone(args.decode_attention_backend)
 
+    def test_dsa_cache_layer_split_rejects_direct_hicache(self):
+        args = self._make_args(
+            enable_dsa_cache_layer_split=True,
+            enable_hierarchical_cache=True,
+            hicache_io_backend="direct",
+            hicache_mem_layout="page_first",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, "does not support HiCache page_first_direct layout"
+        ):
+            args._handle_hicache()
+
 
 class TestNgramExternalSamArgs(CustomTestCase):
     def _make_dummy_ngram_args(self, **overrides):
