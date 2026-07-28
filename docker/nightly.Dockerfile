@@ -2,7 +2,8 @@
 # ubuntu:24.04 base + git clone + editable install from source.
 # No nvidia/cuda base image; PyTorch bundles its own CUDA libraries.
 # Includes pip-installed CUDA 13 nvcc for JIT (DeepGEMM / Triton / FlashInfer),
-# Mooncake transfer engine, and RDMA/NUMA libs for PD disaggregation.
+# FlashInfer prebuilt cubin + jit-cache, Mooncake transfer engine, and RDMA/NUMA
+# libs for PD disaggregation.
 #
 # Build:
 #   docker build -f docker/nightly.Dockerfile -t sglang:v0.5.16 .
@@ -73,6 +74,15 @@ RUN CU=/usr/local/lib/python3.12/dist-packages/nvidia/cu13 && \
     mkdir -p ${CU}/lib ${CU}/lib64 && \
     ln -sf "$CUDART" ${CU}/lib64/libcudart.so && \
     ln -sf "$CUDART" ${CU}/lib/libcudart.so
+
+# Point JIT toolchains (DeepGEMM / Triton / FlashInfer) at the pip-installed CUDA
+ENV CUDA_HOME=/usr/local/cuda
+
+# FlashInfer prebuilt artifacts to skip slow runtime JIT and enable cubin-only
+# kernels without network access. Keep the version aligned with flashinfer_python
+# in python/pyproject.toml. cubin is CUDA-agnostic; jit-cache is CUDA 13 (cu130).
+RUN pip install flashinfer-cubin==0.6.14 --index-url https://flashinfer.ai/whl \
+    && pip install flashinfer-jit-cache==0.6.14 --index-url https://flashinfer.ai/whl/cu130
 
 WORKDIR /sgl-workspace/sglang
 CMD ["/bin/bash"]
