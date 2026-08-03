@@ -1030,6 +1030,14 @@ class Req(ReqDllmMixin):
         self.retraction_count = 0
         self.retraction_mb_id = None
 
+        # For priority-based suspend/resume: when a high-priority request
+        # triggers suspension, lower-priority running requests are moved here.
+        # If suspended_kv_retained is True, their KV cache stays allocated and
+        # they can resume decoding directly; otherwise their KV was released and
+        # they must re-prefill.
+        self.is_suspended = False
+        self.suspended_kv_retained = False
+
         # For observability
         self.metrics_collector = metrics_collector
         if time_stats is not None:

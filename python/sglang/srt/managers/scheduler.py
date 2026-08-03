@@ -25,7 +25,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
-from typing import Any, Deque, Dict, List, Optional, Tuple, Union
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple, Union
 
 from sglang.srt.utils.common import suppress_noisy_warnings  # isort: skip
 
@@ -1072,10 +1072,29 @@ class Scheduler(
             self.enable_priority_scheduling
             and not self.server_args.disable_priority_preemption
         )
+        self.priority_preemption_strategy = server_args.priority_preemption_strategy
+        self.init_priority_suspension()
 
         self.new_token_ratio_tracker = NewTokenRatioTracker.from_server_args(
             self.server_args
         )
+
+    def init_priority_suspension(self):
+        """State for the ``suspend`` priority-preemption strategy.
+
+        suspended_reqs: requests whose decode was paused so higher-priority
+            requests could run. Each carries ``.suspended_kv_retained``, telling
+            resume whether it can decode directly or must re-prefill.
+        suspend_active: True while the suspension holds; blocks admitting
+            requests less preferred than the trigger.
+        suspend_trigger_reqs / suspend_trigger_priority: the requests the
+            suspension was made for, and the least preferred of their priorities
+            (the admission threshold).
+        """
+        self.suspended_reqs: List[Req] = []
+        self.suspend_active = False
+        self.suspend_trigger_reqs: List[Req] = []
+        self.suspend_trigger_priority: Optional[int] = None
 
     def init_soft_watchdog(self, server_args: ServerArgs):
         if (x := server_args.soft_watchdog_timeout) is not None:
@@ -2640,8 +2659,17 @@ class Scheduler(
         self.ipc_channels.send_to_tokenizer.send_output(AbortReq(rid=req.rid), req)
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
 
-    def _build_hisparse_decode_batch(self, reqs):
-        """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
+    def _build_decode_batch_for_running_reqs(self, reqs: List[Req]) -> ScheduleBatch:
+        """Build a decode ScheduleBatch for reqs that already hold their KV cache.
+
+        Used when requests re-enter the running batch outside the normal
+        prefill -> last_batch merge path (hisparse staging -> decode, and
+        resuming priority-suspended requests). ``seq_lens`` is the committed KV
+        length, i.e. one short of ``req.seqlen``: the last sampled token has no
+        KV yet, ``prepare_for_decode`` allocates its slot and bumps seq_lens.
+        That last token is stashed into the future map because decode
+        ``input_ids`` is gathered from there by ``resolve_forward_inputs``.
+        """
         device = self.device
 
         batch = ScheduleBatch.init_new(
@@ -2680,14 +2708,178 @@ class Scheduler(
         batch.sampling_info = SamplingBatchInfo.from_schedule_batch(
             batch, self.model_config.vocab_size
         )
-        # todo hisparse, maybe other info to contain for the new batch
         return batch
+
+    def _build_hisparse_decode_batch(self, reqs):
+        """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
+        # todo hisparse, maybe other info to contain for the new batch
+        return self._build_decode_batch_for_running_reqs(reqs)
+
+    def _commit_suspensions(
+        self,
+        adder: PrefillAdder,
+        can_run_set: Set[Req],
+        trigger_candidates: Optional[List[Req]] = None,
+    ) -> None:
+        """Take ownership of the suspended requests and arm the suspension.
+
+        Ownership and activation are deliberately independent:
+
+        * Every request ``suspend_to_schedule`` pulled out of the running batch
+          moves to ``suspended_reqs``, KV-retained or not. It is already out of
+          the running batch, so the scheduler has to track it either way.
+        * The suspension is *activated* by trigger requests that actually made
+          it into the prefill batch. This must not be gated on
+          ``adder.suspend_list`` being non-empty: a suspension that had to
+          release every KV cache still needs the admission gate, or the
+          requests it just evicted are re-prefilled immediately and steal back
+          the memory the trigger was given.
+
+        If no trigger made it into the batch the suspension bought nothing, and
+        the next ``get_next_batch_to_run`` resumes everything right away.
+        """
+        if adder.suspend_list:
+            self.suspended_reqs.extend(adder.suspend_list)
+            adder.suspend_list = []
+
+        triggers = []
+        for req in trigger_candidates or []:
+            # Identity-based: a candidate can be offered twice in one pass (once
+            # by the admission gate, once by the suspension it triggered).
+            if (
+                req in can_run_set
+                and req not in self.suspend_trigger_reqs
+                and req not in triggers
+            ):
+                triggers.append(req)
+        if not triggers:
+            return
+
+        self.suspend_trigger_reqs.extend(triggers)
+        self.suspend_trigger_priority = self._least_preferred_priority(
+            self.suspend_trigger_reqs
+        )
+        self.suspend_active = True
+
+    def _priority_at_least(self, priority: int, reference: int) -> bool:
+        """True if ``priority`` is at least as preferred as ``reference``.
+
+        Follows the repo-wide convention (see ``_abort_on_queued_limit``):
+        ``direction * a < direction * b`` means a is preferred over b.
+        """
+        direction = 1 if self.schedule_low_priority_values_first else -1
+        return direction * priority <= direction * reference
+
+    def _least_preferred_priority(self, reqs: List[Req]) -> int:
+        pick = max if self.schedule_low_priority_values_first else min
+        return pick(r.priority for r in reqs)
+
+    def _suspension_still_needed(self, running_batch: ScheduleBatch) -> bool:
+        """True while the requests that triggered the suspension still need it.
+
+        Tracks the trigger requests by identity rather than comparing priority
+        values against the running batch: a request admitted in this iteration
+        lives in ``last_batch`` and is not merged into ``running_batch`` until
+        later in ``get_next_batch_to_run``, so a priority scan would not see it
+        and would resume everything one step after suspending.
+        """
+        self.suspend_trigger_reqs = [
+            r for r in self.suspend_trigger_reqs if not r.finished()
+        ]
+        if self.suspend_trigger_reqs:
+            self.suspend_trigger_priority = self._least_preferred_priority(
+                self.suspend_trigger_reqs
+            )
+            return True
+
+        # All trigger requests are done, but keep the suspension while equally
+        # preferred requests are still queued behind them; otherwise the
+        # suspended reqs would contend with them for the KV cache immediately.
+        if self.suspend_trigger_priority is None:
+            return False
+
+        # ... but never when nothing is running: those queued requests did not
+        # fit even with everything the suspension freed, and the suspended reqs
+        # hold the rest of the KV cache. Holding the gate here would spin the
+        # scheduler forever with an empty batch instead of making progress.
+        if running_batch.is_empty():
+            return False
+
+        return any(
+            self._priority_at_least(r.priority, self.suspend_trigger_priority)
+            for r in self.waiting_queue
+        )
+
+    def _try_resume_suspended_reqs(
+        self, running_batch: ScheduleBatch
+    ) -> ScheduleBatch:
+        """Resume suspended requests once the triggering requests are done.
+
+        Called at the top of ``get_next_batch_to_run``:
+
+        * KV-retained suspended reqs are merged back into ``running_batch`` so
+          they continue decoding directly (no re-prefill).
+        * KV-released suspended reqs go back to the ``waiting_queue`` to
+          re-prefill (``_add_request_to_queue`` keeps priority order).
+
+        The suspension state is torn down even when ``suspended_reqs`` is empty:
+        aborting every suspended request would otherwise leave ``suspend_active``
+        armed forever, and the admission gate would starve the queue for good.
+        """
+        if not self.suspended_reqs and not self.suspend_active:
+            return running_batch
+
+        if self.suspend_active and self._suspension_still_needed(running_batch):
+            return running_batch
+
+        self.suspend_active = False
+        self.suspend_trigger_priority = None
+        self.suspend_trigger_reqs = []
+
+        if not self.suspended_reqs:
+            return running_batch
+
+        kv_retained = []
+        kv_released = []
+        for req in self.suspended_reqs:
+            # Aborts are handled in abort_request, which also drops the req from
+            # suspended_reqs, so a finished req here means its KV is already
+            # released and there is nothing left to resume.
+            if req.finished():
+                continue
+            if req.suspended_kv_retained:
+                kv_retained.append(req)
+            else:
+                kv_released.append(req)
+
+        self.suspended_reqs = []
+
+        for req in kv_released:
+            req.is_suspended = False
+            req.suspended_kv_retained = False
+            self._add_request_to_queue(req)
+
+        if kv_retained:
+            for req in kv_retained:
+                req.is_suspended = False
+                req.suspended_kv_retained = False
+            resume_batch = self._build_decode_batch_for_running_reqs(kv_retained)
+            if running_batch.is_empty():
+                running_batch = resume_batch
+            else:
+                running_batch.merge_batch(resume_batch)
+            running_batch.batch_is_full = False
+
+        return running_batch
 
     @scheduler_nvtx_method("scheduler.get_next_batch_to_run")
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
+
+        # Try to resume suspended requests if no high-priority reqs remain.
+        running_batch = self._try_resume_suspended_reqs(running_batch)
 
         if self.enable_fpm:
             self._fpm_batch_t0 = time.monotonic()
@@ -2951,8 +3143,24 @@ class Scheduler(
         mamba_allocator = getattr(self.req_to_token_pool, "mamba_allocator", None)
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
+        suspend_trigger_candidates: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         for req in self.waiting_queue:
+            # While suspension is active, only admit requests at least as
+            # preferred as the trigger. Less preferred ones stay in the queue
+            # until the suspension is lifted.
+            if self.suspend_active and self.suspend_trigger_priority is not None:
+                if not self._priority_at_least(
+                    req.priority, self.suspend_trigger_priority
+                ):
+                    continue
+                # This request is at least as preferred as the trigger, so it is
+                # exactly what the suspension is protecting. Register it as a
+                # trigger as well (if it gets scheduled): otherwise the
+                # suspension is lifted the moment the original triggers finish,
+                # and the suspended reqs come back to contend with it.
+                suspend_trigger_candidates.append(req)
+
             if self.enable_lora and not self._can_schedule_lora_req(req, running_loras):
                 continue
 
@@ -2966,11 +3174,32 @@ class Scheduler(
                     running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
-                if (
-                    not self.enable_priority_preemption
-                    or not adder.preempt_to_schedule(req, self.server_args)
-                ):
+                if not self.enable_priority_preemption:
                     break
+                if self.priority_preemption_strategy == "suspend":
+                    # Retaining a suspended request's KV also retains its
+                    # req_to_token_pool slot, so tell the adder how many slots
+                    # it must actually give up. Without this it can report
+                    # success on the KV budget alone and prepare_for_extend
+                    # then dies in alloc_req_slots.
+                    min_req_slots_to_free = (
+                        len(adder.can_run_list)
+                        + 1
+                        - self.req_to_token_pool.available_size()
+                    )
+                    if not adder.suspend_to_schedule(
+                        req, self.server_args, min_req_slots_to_free
+                    ):
+                        break
+                    # Committing the suspension is deferred until we know this
+                    # request was actually scheduled (see _commit_suspensions).
+                    suspend_trigger_candidates.append(req)
+                    # The suspension freed KV and enough request slots, so
+                    # re-evaluate the budget instead of keeping the stale marker.
+                    running_batch.batch_is_full = False
+                else:
+                    if not adder.preempt_to_schedule(req, self.server_args):
+                        break
 
             if self.enable_hicache_storage:
                 prefetch_done = self.tree_cache.check_prefetch_progress(req.rid)
@@ -3026,10 +3255,20 @@ class Scheduler(
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
+            # Nothing got scheduled after all. Requests that were already
+            # evicted from the running batch must still be handed back, or they
+            # are lost: out of the running batch, out of the waiting queue, and
+            # never finished.
+            self._commit_suspensions(adder, can_run_set=set())
+            for req in adder.preempt_list:
+                self._add_request_to_queue(req)
             return None, running_batch
 
         can_run_set = set(can_run_list)
         self.waiting_queue = [x for x in self.waiting_queue if x not in can_run_set]
+        self._commit_suspensions(
+            adder, can_run_set, trigger_candidates=suspend_trigger_candidates
+        )
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -3701,6 +3940,9 @@ class Scheduler(
 
         # Waiting queues: waiting + bootstrapping + preallocation + kv transfer (decode)
         idle &= len(self.waiting_queue) == 0
+        # Suspended reqs (priority suspend/resume) hold KV cache slots; the
+        # server is not idle while any are pending.
+        idle &= len(self.suspended_reqs) == 0
 
         if not for_health_check:
             # Grammar queue and prefill inflight queue may not produce batch
@@ -4073,6 +4315,35 @@ class Scheduler(
             ):
                 release_kv_cache(req, self.tree_cache, is_insert=False)
             logger.debug(f"Abort queued request. {req.rid=}")
+
+        # Abort suspended requests (priority suspend/resume).
+        if self.suspended_reqs:
+            remaining = []
+            for req in self.suspended_reqs:
+                if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                    # KV-released suspended reqs already gave up their slot and
+                    # KV, so gate on the resource itself rather than on the flag.
+                    if req.req_pool_idx is not None:
+                        release_kv_cache(req, self.tree_cache, is_insert=False)
+                    req.is_suspended = False
+                    req.suspended_kv_retained = False
+                    req.set_finish_with_abort()
+                    self.ipc_channels.send_to_tokenizer.send_output(
+                        AbortReq(rid=req.rid), req
+                    )
+                    logger.debug(f"Abort suspended request. {req.rid=}")
+                else:
+                    remaining.append(req)
+            self.suspended_reqs = remaining
+
+        # Drop aborted trigger requests so the suspension can be lifted. They
+        # are also finished() by now, but a waiting trigger is never re-scanned.
+        if self.suspend_trigger_reqs:
+            self.suspend_trigger_reqs = [
+                r
+                for r in self.suspend_trigger_reqs
+                if not (recv_req.abort_all or r.rid.startswith(recv_req.rid))
+            ]
 
         if self.dllm_config is not None:
             for req in self.dllm_manager.pop_aborted_reqs(

@@ -309,6 +309,7 @@ BF16_GEMM_BACKEND_CHOICES = ["auto", "cutedsl"]
 
 RADIX_EVICTION_POLICY_CHOICES = ["lru", "lfu", "slru", "priority"]
 RETRACTION_POLICY_CHOICES = ["length", "priority"]
+PRIORITY_PREEMPTION_STRATEGY_CHOICES = ["preempt", "suspend"]
 
 RL_ON_POLICY_TARGET_CHOICES = ["fsdp"]
 
@@ -771,6 +772,22 @@ class ServerArgs:
         int,
         "Minimum difference in priorities for an incoming request to have to preempt running request(s).",
     ] = 10
+    priority_preemption_strategy: A[
+        str,
+        Arg(
+            help=(
+                "Strategy for priority-based preemption. 'preempt' is the default "
+                "behavior: preempt just enough running requests to fit the incoming "
+                "high-priority request, and re-prefill preempted requests from scratch. "
+                "'suspend' suspends ALL lower-priority running requests when a "
+                "high-priority request arrives, retaining their KV cache when possible "
+                "(so they resume decoding directly) and releasing KV cache only when "
+                "needed. Suspended requests resume after all higher-priority requests "
+                "finish."
+            ),
+            choices=PRIORITY_PREEMPTION_STRATEGY_CHOICES,
+        ),
+    ] = "preempt"
     retraction_policy: A[
         str,
         Arg(
@@ -7705,6 +7722,13 @@ class ServerArgs:
         if self.retraction_policy == "priority" and not self.enable_priority_scheduling:
             raise ValueError(
                 "--retraction-policy priority requires --enable-priority-scheduling"
+            )
+        if (
+            self.priority_preemption_strategy == "suspend"
+            and not self.enable_priority_scheduling
+        ):
+            raise ValueError(
+                "--priority-preemption-strategy suspend requires --enable-priority-scheduling"
             )
 
         # Check hisparse

@@ -52,6 +52,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     zero_match_result,
 )
+from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.multi_ended_allocator import (
     UnifiedMambaTokenToKVPoolAllocator,
 )
@@ -477,6 +478,7 @@ class PrefillAdder:
         self.req_states = None
         self.can_run_list = []
         self.preempt_list = []
+        self.suspend_list = []
         self.new_chunked_req = None
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
@@ -1254,4 +1256,152 @@ class PrefillAdder:
                 keep_indices.append(i)
         self.running_batch.filter_batch(keep_indices=keep_indices)
         self.preempt_list.extend(preemptible_reqs)
+        return True
+
+    def suspend_to_schedule(
+        self, req: Req, server_args: ServerArgs, min_req_slots_to_free: int = 0
+    ) -> bool:
+        """
+        Suspend ALL lower-priority running requests to serve the new
+        high-priority request.
+
+        Unlike ``preempt_to_schedule`` which only evicts enough requests to
+        fit the incoming request and always releases their KV cache, this
+        method:
+
+        1. Suspends every running request whose priority difference exceeds
+           the threshold (not just enough to fit).
+        2. Retains the KV cache for as many suspended requests as possible
+           (starting from the highest-priority among them) so they can resume
+           decoding directly without re-prefill.
+        3. Releases KV cache from the lowest-priority suspended requests when
+           the remaining free KV is insufficient for the new request, when
+           ``min_req_slots_to_free`` request slots are still needed, or when a
+           request's decode state cannot be replayed on resume.
+
+        All suspended requests -- KV-retained and KV-released alike -- are
+        stored in ``self.suspend_list``. The caller takes ownership of that
+        list and is responsible for resuming them later; nothing goes back to
+        the waiting queue from here.
+
+        ``min_req_slots_to_free`` is the number of ``req_to_token_pool`` slots
+        the caller still needs. Retaining KV also retains the request slot, so
+        a KV-only view of the budget can report success while leaving the slot
+        pool exhausted (``alloc_req_slots`` then raises).
+
+        Returns False without touching any state unless the suspension can
+        actually free enough tokens *and* request slots for the incoming
+        request.
+        """
+        priority_sign = 1 if server_args.schedule_low_priority_values_first else -1
+
+        valid_running_reqs = [
+            r
+            for r in self.running_batch.reqs
+            if r not in self.preempt_list and not r.finished() and not r.is_suspended
+        ]
+
+        # Sort so that the least-preferred (lowest priority relative to the
+        # incoming request) come first — these are the first candidates for
+        # KV release when we need to free memory.
+        sorted_valid_running_reqs = sorted(
+            valid_running_reqs,
+            key=lambda x: (
+                x.priority * (-priority_sign),
+                -x.time_stats.wait_queue_entry_time,
+            ),
+        )
+
+        suspendable_reqs = []
+        for running_req in sorted_valid_running_reqs:
+            priority_diff = (req.priority - running_req.priority) * (-priority_sign)
+            if priority_diff > self.priority_scheduling_preemption_threshold:
+                suspendable_reqs.append(running_req)
+            else:
+                break
+
+        if len(suspendable_reqs) == 0:
+            return False
+
+        # Tokens needed for the incoming request beyond what is currently free.
+        min_tokens_to_remove = (
+            len(req.full_untruncated_fill_ids)
+            - len(req.prefix_indices)
+            + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+            - self.rem_total_tokens
+        )
+
+        # Bail out before mutating anything if even releasing every suspendable
+        # request cannot fit the incoming one. Same check as preempt_to_schedule:
+        # suspending without being able to schedule the trigger request only
+        # costs throughput.
+        releasable_tokens = sum(
+            self._get_running_request_total_token_offset(r) for r in suspendable_reqs
+        )
+        if min_tokens_to_remove > releasable_tokens:
+            return False
+
+        # Each release frees exactly one req_to_token_pool slot (release_kv_cache
+        # ends in req_to_token_pool.free), so the suspendable set must be at
+        # least as large as the slot deficit.
+        if min_req_slots_to_free > len(suspendable_reqs):
+            return False
+
+        # Remove all suspendable requests from the running batch first.
+        # We'll decide per-request whether to retain or release KV.
+        suspendable_set = set(suspendable_reqs)
+        keep_indices = [
+            i
+            for i, running_req in enumerate(self.running_batch.reqs)
+            if running_req not in suspendable_set
+        ]
+        self.running_batch.filter_batch(keep_indices=keep_indices)
+
+        # Resuming a KV-retained request rebuilds a decode batch from its last
+        # sampled token, so retention only works when that token exists and can
+        # be replayed: speculative decoding cannot restore its draft state, and
+        # with the overlap scheduler a request merged from the previous prefill
+        # batch has no sampled token until that batch's result is processed.
+        # Everything else falls back to the release (re-prefill) path.
+        can_retain_kv = self.running_batch.spec_algorithm.is_none()
+
+        # Decide KV retention.  ``suspendable_reqs`` is already sorted
+        # lowest-priority-first, so the least preferred requests give up their
+        # KV (and their request slot) before the more preferred ones.
+        for running_req in suspendable_reqs:
+            token_offset = self._get_running_request_total_token_offset(running_req)
+
+            if (
+                min_tokens_to_remove > 0
+                or min_req_slots_to_free > 0
+                or not (can_retain_kv and len(running_req.output_ids) > 0)
+            ):
+                # Not enough free KV / request slots — release this req's KV
+                # cache, and with it the future-decode budget it had reserved.
+                # is_insert=True saves the prefix into the radix tree so the
+                # eventual re-prefill is cheaper: reset_for_retract keeps
+                # output_ids, so the re-prefill matches prompt + output.
+                # release_kv_cache already frees req_to_token_pool and sets kv=None.
+                self.rem_total_token_offset -= token_offset
+                release_kv_cache(running_req, self.tree_cache, is_insert=True)
+                running_req.reset_for_retract()
+                running_req.is_suspended = True
+                running_req.suspended_kv_retained = False
+                min_tokens_to_remove -= token_offset
+                min_req_slots_to_free -= 1
+            else:
+                # Enough free KV — retain KV cache.  The req keeps its
+                # req_pool_idx, kv, prefix_indices, last_node, output_ids, etc.
+                # It can resume decoding directly when unsuspended.
+                # Its token offset stays booked: the KV is still allocated and
+                # the request will need that decode budget again on resume.
+                running_req.is_suspended = True
+                running_req.suspended_kv_retained = True
+
+            # Both flavors are owned by the scheduler's suspended set. Sending
+            # the KV-released ones straight back to the waiting queue would let
+            # them re-prefill and steal back the memory the suspension just
+            # freed, before the trigger request even runs.
+            self.suspend_list.append(running_req)
+
         return True
